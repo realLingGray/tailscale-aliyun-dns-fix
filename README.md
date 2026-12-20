@@ -1,179 +1,151 @@
-# 阿里云 ECS 与 Tailscale 共存指南 · DNS 超时和软件源连接失败
+# Tailscale × 阿里云 ECS · DNS 与软件源修复
 
-当 SSH 还能通过 IP 登录，但 `apt`、`dnf` 和 `getent` 都解析不了域名时，先检查阿里云内网 DNS 的回包有没有被 Tailscale 的 `ts-input` 规则丢弃。
+在阿里云 Linux 服务器上排查两个连续但独立的故障：安装 Tailscale 后域名解析超时，以及 DNS 恢复后仍然连不上内网软件源。一个 Bash 文件就可以离线启动，无需 Python、Git 或在线安装器。
 
-本文整理自 Alibaba Cloud Linux 3 和 Ubuntu 24.04 的两次排障。附带的 Python 工具把手工操作整理为可检查、可卸载的 systemd 服务。**已运行旧版 `aliyun-dns-fix.timer` 且解析正常的机器，无需重新安装。**
+**已用旧版修好的服务器**：选 5 查看状态即可。旧版定时器仍在运行时，本版拒绝重复安装 DNS 规则。若只需处理软件源，可直接选 3。
 
-**快速入口**  DNS 查询超时见第 1–3 节。域名已有 IP 但连接超时，Ubuntu 用户直接看第 4 节，Alibaba Cloud Linux 用户看第 5 节。两项修复相互独立。
+## 快速开始
 
-## 先判断是否适用
+下载并检查 [install.sh](install.sh)，在目标 Linux 服务器执行：
 
-| 现象 | 下一步 |
-| --- | --- |
-| `Curl error (6)`、`Could not resolve host`、多个域名查询超时 | 检查上游 DNS、路由和防火墙计数 |
-| `Curl error (7)`、已解析出 IP 但连接 80 端口超时 | 单独测试软件源的 TCP 连接 |
-| `Could not get lock /var/lib/apt/lists/lock` | 查看占锁进程并等待更新完成，不要删除锁文件 |
-| 仅一台设备在 Tailscale 中离线 | 单独检查这台设备的连接，不能据此判断 DNS 故障 |
+```bash
+sudo bash install.sh
+```
 
-阿里云 VPC 默认 DNS 为 `100.100.2.136` 和 `100.100.2.138`，都属于 `100.64.0.0/10`。Tailscale 在 Linux 上可能通过以下规则防止其他接口伪造组网来源地址。
+菜单每次处理一项，完成后退出。首次使用建议选 **4**。检测会发起网络请求，每个写入步骤都需输入 `y`。直接回车默认跳过。
+
+| 菜单 | 直接运行 | 功能 |
+| --- | --- | --- |
+| 1 | `sudo bash install.sh check` | 查看 DNS、路由、解析结果与丢包计数 |
+| 2 | `sudo bash install.sh dns` | 确认后安装 DNS 例外及开机维护服务 |
+| 3 | `sudo bash install.sh mirror` | 检查仓库、备份、切换 HTTPS 公网镜像并刷新索引 |
+| 4 | `sudo bash install.sh auto` | 先检查 DNS，再判断是否需要换源 |
+| 5 | `sudo bash install.sh status` | 查看新旧定时器和防火墙规则 |
+| 6 | `sudo bash install.sh uninstall` | 移除本版 DNS 服务及例外，保留软件源 |
+| 7 | `sudo bash install.sh restore` | 按备份 ID 恢复软件源并刷新索引 |
+| 0 | — | 退出 |
+
+辅助入口 `check.sh`、`fix-dns.sh`、`fix-mirror.sh`、`uninstall.sh` 依赖同目录下的 install.sh。只下载主文件就能使用全部功能。
+
+### DNS 已经坏了，无法访问 GitHub
+
+在联网电脑下载脚本。在文件所在目录打开 PowerShell，把下面的地址和用户名换成目标服务器的实际值，优先使用能直连的 IP。
+
+```powershell
+scp .\install.sh user@100.x.y.z:~/
+ssh user@100.x.y.z
+```
+
+登录 Linux 后执行 `sudo bash ~/install.sh`。若 SSH 也不可用，改用云控制台。请保留备用登录通道，不要关闭当前 SSH 会话。不要通过管道直接执行未经检查的远程脚本。
+
+## 环境与范围
+
+- 目标系统包括 Ubuntu 24.04、Debian 12/13、Alibaba Cloud Linux 3。需要 Bash 4.4+、systemd、iproute2、getent、GNU coreutils、awk、grep 和常用系统工具。换源另需 curl、有效 CA 证书和 apt-get 或 dnf。
+- DNS 修复要求 iptables 能看到 Tailscale 的 `ts-input` 链，且具有预期的 CGNAT 丢弃规则。支持 iptables-nft 兼容接口，不改原生 nftables 专用链。只针对阿里云默认 IPv4 DNS。
+- 工具不重启 Tailscale，不改 ACL、Peer Relay、SSH、反向路径过滤或软件包签名策略。不会自动切换 MagicDNS 偏好。公网下载可能计入流量费用。
+- 这是从实机排障步骤整理的 Bash 版。发布前应在有控制台的测试机验证，尤其是 Tailscale 重启、网卡变化和主机重启后的行为。
+
+## 案例一 · DNS 查询超时
+
+**症状**包括 Curl error (6)、Could not resolve host、多个域名解析超时。SSH 通过 IP 仍能登录。Ubuntu 的 127.0.0.53 是本地入口，可通过 `resolvectl dns` 确认上游。
+
+阿里云默认 DNS 为 `100.100.2.136`、`100.100.2.138`，均处于 `100.64.0.0/10`。Tailscale 的防伪造规则可能丢弃从云网卡返回的响应：
 
 ```text
 -A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP
 ```
 
-即使查询从正确的网卡发出，响应仍可能在返回时被丢弃。规则累计计数包含其他流量，需要结合查询前后的计数变化、例外命中和解析结果判断。
-
-### 1. 只读检查
-
-要求 Linux、systemd、`/usr/bin/python3`（3.6+）、iproute2、getent 和能看到 `ts-input` 的 iptables。支持 iptables-nft 兼容层，不处理原生 nftables 专用链。通过云控制台保留备用登录方式。先阅读脚本，再在项目目录运行。
+系统路由正确也不能排除回包被过滤。先选 1，确认两台 DNS 的路由都走相同的云网卡，且确实使用这两个上游。有 dig 时可以直接验证：
 
 ```bash
-cat /etc/resolv.conf
-command -v resolvectl >/dev/null && resolvectl dns
-sudo systemctl is-active aliyun-dns-fix.timer
-sudo /usr/bin/python3 -I ecs_dns.py check
-```
-
-Ubuntu 中的 `127.0.0.53` 是本机解析入口，实际 DNS 看 `resolvectl dns`。确认两台阿里云 DNS 都经同一张物理网卡访问，并且上游确实使用它们。若有 dig，可直接查询以排除本地缓存和转发器的影响。
-
-```bash
+sudo iptables -nvL ts-input --line-numbers
 for dns in 100.100.2.136 100.100.2.138; do
-  dig +time=2 +tries=1 @"$dns" mirrors.cloud.aliyuncs.com A
+    dig +time=2 +tries=1 @"$dns" mirrors.cloud.aliyuncs.com A
 done
 sudo iptables -nvL ts-input --line-numbers
 ```
 
-若直查正常而系统查询失败，先检查 DNS 转发和分流策略。若没有目标 DROP 规则、路由走错网卡或 DNS 使用其他地址，停止安装并按实际环境排查。
+计数包含其他流量。若直查成功而系统失败，优先排查 DNS 转发和分流。若使用自定义 DNS、出口节点或复杂策略路由，请先人工核对。**菜单 4** 仅当两个镜像域名均无法解析时才尝试引导安装。网卡由路由推断，用户须确认接口和上游。遇到旧版保护时，先检查其服务状态。
 
-### 2. 安装与验证
+### 修复与验证
 
-仅在确认需要例外时执行。默认网卡为 `eth0`，其他网卡在安装和卸载时都追加同一参数，例如 `--interface ens3`。
+选 2 后，将四条例外放在 ts-input 顶部，限定网卡、两个 DNS 源地址、TCP/UDP 源端口 53、已建立连接及回复方向。RETURN 让响应继续接受调用链后面的检查。不会放行整个 CGNAT 网段。
 
 ```bash
-sudo /usr/bin/python3 -I ecs_dns.py install
-sudo /usr/bin/python3 -I ecs_dns.py check
-systemctl is-enabled ecs-ts-dns.timer
-systemctl is-active ecs-ts-dns.timer
+sudo bash install.sh status
+sudo journalctl -u ecs-ts-dns-bash.service -n 30 --no-pager
+getent ahostsv4 mirrors.cloud.aliyuncs.com
+getent ahostsv4 controlplane.tailscale.com
 ```
 
-预期两个域名均返回 IPv4，定时器显示 `enabled`、`active`。检查带 `ecs-ts-dns-v1` 标记的规则是否在 DROP 之前。一次普通查询往往只命中一条 UDP 规则。缓存命中时计数可能不变，可用上面的 dig 复测。
+期望定时器为 enabled、active，查询返回地址，带 ecs-ts-dns-bash-v2 标记的规则在 DROP 前并有命中。缓存可能导致计数不变。服务是 oneshot，完成后 inactive 正常。
 
-**仅当直查已恢复、系统仍由 Tailscale 接管且解析失败时**，记录原偏好后尝试以下命令。脚本不会自动更改此设置。
+如果直查恢复但系统查询仍失败，且确认 Tailscale 正在接管 DNS，可先记下原偏好，再单独尝试：
 
 ```bash
 sudo tailscale set --accept-dns=false
-command -v resolvectl >/dev/null && sudo resolvectl flush-caches
-sudo /usr/bin/python3 -I ecs_dns.py check
+sudo bash install.sh check
 ```
 
-该操作可能影响 MagicDNS 和分流域名。不要直接改写自动生成的 resolv.conf。若原来接受 Tailscale DNS，可用 `sudo tailscale set --accept-dns=true` 恢复。
+这可能影响 MagicDNS 和分流域名。原来启用时，可用 `sudo tailscale set --accept-dns=true` 恢复。不要手工覆盖自动生成的 resolv.conf。
 
-### 3. 规则如何生效
+### 服务维护和卸载
 
-- 每个 DNS 地址分别匹配 UDP 和 TCP。仅处理指定接口上源端口 53、连接跟踪状态为 ESTABLISHED、方向为 REPLY 的包。
-- `RETURN` 让包回到调用链，继续经过其余防火墙策略。工具不清空防火墙，不对外开放端口，不改 ACL、Peer Relay、软件源或反向路径过滤。
-- 安装时立即执行一次，开机后由定时器每约 30 秒检查一次。只补缺失条目，重建链后可能短暂中断。若外部工具只改变规则顺序，需人工核实。Tailscale 升级更换后端后需重新排查。
-- 工具写入 `/usr/local/sbin/ecs-ts-dns.py` 和 `/etc/systemd/system/ecs-ts-dns.{service,timer}`。旧版标记或文件内容冲突会阻止安装。服务为 oneshot，完成后 inactive 属正常现象。
-- 失败时检查 `sudo journalctl -u ecs-ts-dns.service -n 30 --no-pager`。安装中途失败可能留下文件或部分规则，可使用同一版本卸载。
+- 脚本副本位于 `/usr/local/sbin/ecs-ts-dns-bash`，网卡记录位于 `/var/lib/ecs-ts-dns-bash/device`，服务及定时器位于 `/etc/systemd/system/ecs-ts-dns-bash.{service,timer}`。
+- 每约 30 秒检查缺失条目，链重建后可能短暂中断。工具不会重新排列已存在的规则。网卡、规则顺序或防火墙后端变化后需重新检查。
+- 选 6 会移除本版维护服务和匹配的规则，DNS 故障可能复现。旧版 aliyun-dns-fix.timer 和 ecs-ts-dns.timer 不会被移除。若已删除下载文件，可用 `sudo bash /usr/local/sbin/ecs-ts-dns-bash uninstall`。
 
-### 4. 杭州案例 · DNS 恢复后，Ubuntu 24.04 仍无法更新
+## 案例二 · DNS 已恢复，但内网镜像连接超时
 
-这台实例随后出现了第二个故障。APT 已经把镜像域名解析为 `100.100.2.148`，但 TCP 80 端口连接超时。失败的索引包括 `noble`、`noble-updates`、`noble-backports` 和 **`noble-security`**。即使出现 `47 packages can be upgraded` 或 `Reading package lists... Done`，APT 也可能还在使用旧索引。
-
-#### 先区分路由和回包过滤
+Ubuntu 24.04 案例中，APT 已解析出 `100.100.2.148`，但 TCP 80 超时。Alibaba Cloud Linux 3 上也可能出现 DNF Curl error (7)。DNS 例外不会放行 HTTP 回包。
 
 ```bash
 getent ahostsv4 mirrors.cloud.aliyuncs.com
-ip route get 100.100.2.148     # 换成你实际解析到的地址
-sudo iptables -nvL ts-input --line-numbers
+ip route get 100.100.2.148  # 请换成当前实际地址
 for base in http://mirrors.cloud.aliyuncs.com https://mirrors.aliyun.com; do
-  curl -4 -fsS --connect-timeout 5 --max-time 12 -o /dev/null \
-    -w '%{remote_ip} HTTP %{http_code}\n' "$base/ubuntu/dists/noble-security/InRelease"
-done
-sudo iptables -nvL ts-input --line-numbers
-```
-
-| 观察结果 | 如何判断 |
-| --- | --- |
-| 路由为 `dev tailscale0` | 该次查询选择了隧道出口，检查已接受的子网路由和策略路由 |
-| 路由为 `eth0` 或 `ens3` | 出站走云网卡，仍需检查回包过滤、云网络策略和镜像服务 |
-| 内网超时、公网 HTTPS 成功 | 可切换到公网镜像以恢复更新。仅凭地址重叠不能确认是 Tailscale 导致超时 |
-| 两边都失败 | 先检查 DNS、公网出口、代理和 TLS 证书，暂缓换源 |
-
-这次的镜像 IP 属于 `100.64.0.0/10`。上一节的 DNS 例外只处理源端口 53 的响应，无法解决镜像服务器的 HTTP 连接问题。无需为此放行整个地址段。
-
-#### 切换到阿里云公网 HTTPS 镜像
-
-适用于 Ubuntu 24.04 的标准 `/ubuntu` 仓库，需 Python 3.10+ 和 curl。仅遇到软件源问题可以直接从这里开始，无需安装 DNS 定时器。先确认允许使用公网流量，费用和流量额度取决于套餐。
-
-```bash
-# 预览涉及的文件，不写盘
-python3 -I ubuntu_mirror.py check
-
-# 探测公网基础源和安全源，备份后换源。请保留输出中的 Backup ID
-sudo /usr/bin/python3 -I ubuntu_mirror.py apply
-
-# 单独刷新索引，任一仓库获取错误均视为失败
-sudo apt-get update --error-on=any
-```
-
-工具处理 `/etc/apt/sources.list` 和 `/etc/apt/sources.list.d/` 下的 `.list`、`.sources`。仅替换指向 `mirrors.cloud.aliyuncs.com/ubuntu` 的 HTTP 或 HTTPS 仓库地址，保留套件、组件、签名设置和注释。禁用的 deb822 段也会更新匹配的 URI，但不会启用该段。不改第三方域名、`ubuntu-ports`、Tailscale、SSH 或防火墙。遇到软链接请手工核对。
-
-**验证标准**是更新命令退出码为 0，且原先启用的四个套件都能看到公网源的 Hit 或 Get，尤其要检查安全源。若输出还有 Failed to fetch，按具体仓库继续排查。脚本不安装或升级任何软件包。
-
-```text
-Hit:1 https://mirrors.aliyun.com/ubuntu noble InRelease
-Hit:2 https://mirrors.aliyun.com/ubuntu noble-updates InRelease
-Hit:3 https://mirrors.aliyun.com/ubuntu noble-backports InRelease
-Hit:4 https://mirrors.aliyun.com/ubuntu noble-security InRelease
-```
-
-上面是示例，序号、语言和顺序可能不同。若遇到 APT 锁，用 `ps -p <PID> -o pid,etime,cmd` 查看占锁进程，等待结束后重试，不要删除锁文件。
-
-#### 回滚 Ubuntu 软件源
-
-备份位于 `/var/backups/ecs-ts-apt/<Backup ID>/`。脚本按文件原子替换，多文件操作中断时可使用本次备份恢复。若之后有人修改了配置，脚本会拒绝覆盖，请先手工比对。
-
-```bash
-sudo ls /var/backups/ecs-ts-apt/
-sudo /usr/bin/python3 -I ubuntu_mirror.py restore 你的备份ID
-sudo apt-get update --error-on=any
-```
-
-### 5. 北京案例 · Alibaba Cloud Linux 3 的 DNF 镜像
-
-用真实的仓库索引做对照。以下路径适用于 Alibaba Cloud Linux 3 x86_64。
-
-```bash
-for base in http://mirrors.cloud.aliyuncs.com https://mirrors.aliyun.com; do
-  curl -4 -fsS --connect-timeout 5 --max-time 12 -o /dev/null \
-    -w '%{remote_ip} HTTP %{http_code}\n' "$base/alinux/3/os/x86_64/repodata/repomd.xml"
+    curl -4fsS --max-time 12 -o /dev/null -w '%{remote_ip} HTTP %{http_code}\\n' \
+      "$base/ubuntu/dists/noble-security/InRelease"
 done
 ```
 
-仅当内网失败、公网成功且允许公网流量时，备份受影响的源文件，将对应的 `http://mirrors.cloud.aliyuncs.com` 前缀改成 `https://mirrors.aliyun.com`。保留原路径、发行版及签名校验。公网访问可能计费。其他内网服务需分别检查。
+若出口是 tailscale0，检查已接受的子网路由。若走 eth0 或 ens3，仍需检查回包过滤、云网络策略及镜像服务。地址重叠本身无法证明故障原因。两边都失败时先排查网络、证书和 DNS。
 
-| 系统 | 查找配置 | 验证 |
+### 选 3 切换公网镜像
+
+仅将匹配的内网地址换成 `https://mirrors.aliyun.com`。公网样例探测失败会停止。菜单 4 在内网样例正常时跳过换源。样例无法覆盖所有仓库，最终以索引刷新为准。
+
+| 平台 | 检查范围 | 样例索引 |
 | --- | --- | --- |
-| Alibaba Cloud Linux 3 | `grep -nF mirrors.cloud.aliyuncs.com /etc/yum.repos.d/*.repo` | `sudo dnf --refresh makecache` |
+| Ubuntu | sources.list、sources.list.d 下 .list 和 .sources | 当前代号的安全更新 InRelease |
+| Debian | 同上，支持 debian 与 debian-security | 当前代号的基础源 InRelease |
+| Alibaba Cloud Linux 3 | /etc/yum.repos.d/*.repo 中的 alinux 路径 baseurl | 对应架构的 os 仓库 repomd.xml |
 
-### 6. 卸载 DNS 维护服务
+工具保留注释、套件、签名设置和其他域名。匹配的禁用仓库地址也会更换，但不会被启用。仅适配标准格式与 LF 换行，软链接和自定义源请手工核对。多文件逐一替换，发生中断时可按备份恢复。
+
+### 确认更新完成
+
+Ubuntu 或 Debian 可重复执行 `sudo apt-get -o APT::Update::Error-Mode=any update`。确认命令返回 0，原先启用的套件都能获取索引。Ubuntu Noble 尤其要检查 noble-security。看到 47 packages can be upgraded 或 Reading package lists... Done 仍可能在使用旧缓存。若有 Failed to fetch，继续检查对应仓库。
+
+APT 遇到锁冲突，用 `ps -p <PID> -o pid,etime,cmd` 查看进程并等待。不要删除锁文件。DNF 自动验证仅覆盖 alinux3-*，可另运行 `sudo dnf --refresh makecache` 检查其他仓库。工具只更新索引，不升级软件包。
+
+### 选 7 回滚
+
+备份位于 `/var/backups/ecs-ts-dns-bash/<ID>/`。before 保存原内容，after 保存换源内容。选择对应 ID 恢复。检测到后续手动修改会停止，需人工比对。恢复后内网镜像仍可能超时。菜单 6 不删除这些备份。
+
+## 测试和提交
 
 ```bash
-sudo /usr/bin/python3 -I /usr/local/sbin/ecs-ts-dns.py uninstall
+for script in *.sh; do bash -n "$script"; done
+bash test.sh
 ```
 
-使用安装时的网卡参数。该操作停止定时器并删除本工具的规则和文件，原来的 DNS 故障可能重现。手动改过的 DNS 偏好和软件源需分别恢复。此命令不卸载旧版脚本。
+离线测试使用临时配置和模拟 iptables，不需要 sudo。仓库包含 [.github/workflows/check.yml](.github/workflows/check.yml)，提交后可在 Actions 查看结果。网页上传时请保留隐藏目录和 .gitattributes，README.md 与 install.sh 放在仓库根目录。
 
-## 测试与参考
+## 参考
 
-使用 Python 3.10+ 运行 `python3 -m unittest -v`。测试通过模拟路由、防火墙和 systemd 检查重复安装、缺失规则恢复、卸载及异常环境拦截。换源测试使用临时目录，覆盖两种格式、重复执行、恢复及后续编辑保护。发布前请在有备用控制台的测试实例上验证实际回包和重启后的行为。
-
+- [Tailscale 防火墙模式](https://tailscale.com/docs/reference/netfilter-modes)
+- [Tailscale CGNAT 兼容与安全影响](https://tailscale.com/docs/reference/cgnat-interoperability)
+- [阿里云 DNS 故障讨论](https://github.com/tailscale/tailscale/issues/21249)
 - [阿里云 ECS 默认 DNS](https://help.aliyun.com/zh/ecs/how-do-i-customize-the-dns-settings-of-a-linux-instance)
-- [Tailscale Linux 防火墙模式](https://tailscale.com/docs/reference/netfilter-modes)
-- [Tailscale CGNAT 兼容选项及安全影响](https://tailscale.com/docs/reference/cgnat-interoperability)
-- [阿里云 ECS DNS 故障讨论 #21249](https://github.com/tailscale/tailscale/issues/21249)
-- [阿里云内网镜像与公网镜像](https://help.aliyun.com/zh/ecs/known-issues-of-public-images)
-- [Ubuntu 24.04 apt-get 参数](https://manpages.ubuntu.com/manpages/noble/man8/apt-get.8.html)
 - [阿里云 Ubuntu 镜像](https://developer.aliyun.com/mirror/ubuntu)
-- [Noble 安全更新索引](https://mirrors.aliyun.com/ubuntu/dists/noble-security/)
+- [Ubuntu apt-get 文档](https://manpages.ubuntu.com/manpages/noble/man8/apt-get.8.html)
